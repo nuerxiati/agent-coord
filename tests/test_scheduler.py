@@ -448,9 +448,59 @@ class DecideTest(unittest.TestCase):
         self.assertEqual(decision["reason"], "insufficient")
 
 
+class GroupCliTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        for group, host in zip(("beta", "alpha"), _hosts()):
+            coord.atomic_write(str(self.root / f"pool_{group}.json"), {**_cfg(), "hosts": [host]})
+
+    def cli(self, *args):
+        buf = StringIO()
+        with redirect_stdout(buf):
+            code = coord.main(["--home", str(self.root), "--no-probe", *args])
+        self.assertEqual(code, 0)
+        return buf.getvalue()
+
+    def test_groups_require_explicit_selection(self):
+        self.assertEqual(self.cli("groups").splitlines(), ["alpha", "beta"])
+        with self.assertRaisesRegex(SystemExit, "--group"):
+            self.cli("status")
+        with self.assertRaises(SystemExit):
+            self.cli("--group", "../alpha", "init")
+
+    def test_status_and_state_are_isolated(self):
+        for group, included, excluded in (("alpha", 1, 0), ("beta", 0, 1)):
+            board = self.cli("--group", group, "status")
+            self.assertIn(_hosts()[included]["id"], board)
+            self.assertNotIn(_hosts()[excluded]["id"], board)
+            self.assertTrue((self.root / "groups" / group / "leases").is_dir())
+
+    def test_legacy_leases_stay_with_designated_group(self):
+        (self.root / "leases").mkdir()
+        (self.root / "legacy_group").write_text("alpha", encoding="utf-8")
+        for group in ("alpha", "beta"):
+            self.cli("--group", group, "init")
+        self.assertFalse((self.root / "groups/alpha/leases").exists())
+        self.assertTrue((self.root / "groups/beta/leases").is_dir())
+
+    def test_other_group_host_matches_id_and_addresses(self):
+        for field in ("id", "ssh", "node_ip"):
+            key = _hosts()[0][field]
+            self.assertEqual(coord.other_group_host(str(self.root), "alpha", key), "beta")
+            self.assertIsNone(coord.other_group_host(str(self.root), "beta", key))
+
+    def test_observe_rejects_ambiguous_membership(self):
+        with patch.object(coord, "match_self", return_value=_hosts()[0]):
+            with self.assertRaisesRegex(SystemExit, "alpha beta"):
+                self.cli("observe-self")
+
+
 class LedgerCliTest(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.mkdtemp(prefix="coord-test-")
+        shutil.copyfile(ROOT / "pool_demo.json", Path(self.home) / "pool.json")
         with redirect_stdout(StringIO()):
             coord.main(["--home", self.home, "init"])
         pool = coord.read_json(os.path.join(self.home, "pool.json"))

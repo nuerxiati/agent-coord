@@ -24,8 +24,8 @@ import hmac
 import json
 import os
 import random
+import re
 import secrets
-import shutil
 import signal
 import socket
 import subprocess
@@ -49,6 +49,7 @@ DIRS = (
 )
 # Naive clock times from the admin are Beijing time. China has no daylight saving.
 CN_TZ = timezone(timedelta(hours=8))
+GROUP_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 
 
 def _utf8_stdio() -> None:
@@ -137,23 +138,109 @@ def new_id(prefix: str) -> str:
     return f"{prefix}-{stamp}-{os.urandom(3).hex()}"
 
 
-def load_pool(home: str) -> dict:
-    path = os.path.join(home, "pool.json")
-    if not os.path.exists(path):
-        bundled = os.path.join(SCRIPT_DIR, "pool.json")
-        if os.path.exists(bundled):
-            shutil.copy(bundled, path)
+def pool_path(root: str, group: str) -> str:
+    return os.path.join(root, f"pool_{group}.json")
+
+
+def legacy_state_group(root: str) -> str | None:
+    path = os.path.join(root, "legacy_group")
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read().strip()
+    except OSError:
+        return None
+    if GROUP_RE.match(text):
+        return text
+    return None
+
+
+def group_home(root: str, group: str) -> str:
+    grouped = os.path.join(root, "groups", group)
+    if (
+        legacy_state_group(root) == group
+        and os.path.isdir(os.path.join(root, "leases"))
+        and not os.path.isdir(os.path.join(grouped, "leases"))
+    ):
+        return root
+    return grouped
+
+
+def list_groups(root: str) -> list[str]:
+    if not os.path.isdir(root):
+        return []
+    names = []
+    for name in os.listdir(root):
+        if not (name.startswith("pool_") and name.endswith(".json")):
+            continue
+        group = name[5:-5]
+        if GROUP_RE.match(group):
+            names.append(group)
+    return sorted(names)
+
+
+def require_group_name(group: str) -> str:
+    text = (group or "").strip()
+    if not GROUP_RE.match(text):
+        raise SystemExit("组名只能用小写字母、数字和短横线")
+    return text
+
+
+def load_pool_file(path: str) -> dict:
     pool = read_json(path)
     if not pool or "hosts" not in pool:
         raise SystemExit(f"缺少资源池文件: {path}")
     return pool
 
 
-def ensure_home(home: str) -> dict:
+def load_pool(home: str) -> dict:
+    path = getattr(load_pool, "path", None)
+    if not path:
+        raise SystemExit("缺少资源池路径")
+    return load_pool_file(path)
+
+
+def legacy_pool_path(root: str) -> str | None:
+    path = os.path.join(root, "pool.json")
+    if os.path.isfile(path) and not list_groups(root):
+        return path
+    return None
+
+
+def ensure_legacy(root: str) -> tuple[str, dict]:
+    path = legacy_pool_path(root)
+    if not path:
+        raise SystemExit("缺少资源池文件")
+    os.makedirs(root, exist_ok=True)
+    for rel in DIRS:
+        os.makedirs(os.path.join(root, rel), exist_ok=True)
+    load_pool.path = path
+    return root, load_pool_file(path)
+
+
+def ensure_group(root: str, group: str) -> tuple[str, dict]:
+    group = require_group_name(group)
+    path = pool_path(root, group)
+    if not os.path.isfile(path):
+        known = " ".join(list_groups(root)) or "（还没有资源池）"
+        raise SystemExit(f"没有这个组: {group}。当前有: {known}")
+    home = group_home(root, group)
     os.makedirs(home, exist_ok=True)
     for rel in DIRS:
         os.makedirs(os.path.join(home, rel), exist_ok=True)
-    return load_pool(home)
+    load_pool.path = path
+    return home, load_pool_file(path)
+
+
+def other_group_host(root: str, group: str, key: str) -> str | None:
+    for other in list_groups(root):
+        if other == group:
+            continue
+        pool = load_pool_file(pool_path(root, other))
+        if find_host(pool, key):
+            return other
+    return None
 
 
 def append_event(home: str, kind: str, **fields) -> None:
@@ -760,7 +847,7 @@ def collect_local_signals() -> tuple[str, str, str]:
 def observe_self(home: str, pool: dict) -> dict:
     host = match_self(pool)
     if host is None:
-        raise SystemExit("这台机器不在 pool.json 里，拒绝写入观测")
+        raise SystemExit("这台机器不在当前资源池里，拒绝写入观测")
     npu_text, ps_text, containers = collect_local_signals()
     if "npu-smi" not in npu_text and "Ascend" not in npu_text and "NPU" not in npu_text:
         parsed = {
@@ -1640,6 +1727,27 @@ def do_observe(home: str, pool: dict, args) -> int:
     return 0
 
 
+def do_groups(root: str, args) -> int:
+    names = list_groups(root)
+    message = "\n".join(names) if names else "（还没有资源池）"
+    emit({"kind": "groups", "message": message, "groups": names}, args.json)
+    return 0
+
+
+def resolve_observe_group(root: str) -> tuple[str, str, dict]:
+    matches = []
+    for group in list_groups(root):
+        pool = load_pool_file(pool_path(root, group))
+        if match_self(pool) is not None:
+            matches.append(group)
+    if not matches:
+        raise SystemExit("这台机器不在任何资源池里，拒绝写入观测")
+    if len(matches) > 1:
+        raise SystemExit("这台机器出现在多个资源池里: " + " ".join(matches))
+    home, pool = ensure_group(root, matches[0])
+    return matches[0], home, pool
+
+
 def lease_child_env(home: str, lease_id: str) -> dict:
     env = os.environ.copy()
     lease = read_json(os.path.join(home, "leases", lease_id + ".json")) or {}
@@ -1753,7 +1861,11 @@ def do_run(home: str, pool: dict, args) -> int:
             sys.executable,
             os.path.abspath(__file__),
             "--home",
-            home,
+            args.root,
+        ]
+        if getattr(args, "group", ""):
+            cmd.extend(["--group", args.group])
+        cmd.extend([
             "hold",
             "--owner",
             owner,
@@ -1763,7 +1875,7 @@ def do_run(home: str, pool: dict, args) -> int:
             lease["id"],
             "--",
             *args.command,
-        ]
+        ])
         subprocess.Popen(cmd, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         emit({"granted": True, "detached": True, "lease": lease, "message": f"DETACHED {lease['id']}"}, args.json)
         return 0
@@ -1776,7 +1888,10 @@ def do_init(home: str, pool: dict, args) -> int:
 
 
 def save_pool(home: str, pool: dict) -> None:
-    atomic_write(os.path.join(home, "pool.json"), pool)
+    path = getattr(load_pool, "path", None)
+    if not path:
+        raise SystemExit("缺少资源池路径")
+    atomic_write(path, pool)
 
 
 def admin_file(home: str) -> str:
@@ -1930,6 +2045,10 @@ def do_admin_host_add(home: str, pool: dict, args) -> int:
         pool = load_pool(home)
         if find_host(pool, host_id) or find_host(pool, ssh_addr) or find_host(pool, node_ip):
             raise SystemExit("同名或同地址的机器已经在池里")
+        for key in (host_id, ssh_addr, node_ip):
+            other = other_group_host(args.root, args.group, key)
+            if other:
+                raise SystemExit(f"{key} 已经在 {other} 的资源池里")
         pool["hosts"].append(
             {
                 "id": host_id,
@@ -1959,11 +2078,17 @@ def do_admin_host_set(home: str, pool: dict, args) -> int:
             other = find_host(pool, args.ssh.strip())
             if other and other["id"] != host["id"]:
                 raise SystemExit("这个 SSH 地址已经属于别的机器")
+            taken = other_group_host(args.root, args.group, args.ssh.strip())
+            if taken:
+                raise SystemExit(f"{args.ssh.strip()} 已经在 {taken} 的资源池里")
             host["ssh"] = args.ssh.strip()
         if args.node_ip:
             other = find_host(pool, args.node_ip.strip())
             if other and other["id"] != host["id"]:
                 raise SystemExit("这个训练网地址已经属于别的机器")
+            taken = other_group_host(args.root, args.group, args.node_ip.strip())
+            if taken:
+                raise SystemExit(f"{args.node_ip.strip()} 已经在 {taken} 的资源池里")
             host["node_ip"] = args.node_ip.strip()
         if args.npus is not None:
             npus = int(args.npus)
@@ -2188,14 +2313,15 @@ def dispatch_admin(home: str, pool: dict, args) -> int:
     raise SystemExit(f"未知管理命令 {cmd}")
 
 
-def split_global(argv: list[str]) -> tuple[str, bool, bool, list[str]]:
-    """Pull --home/--json/--no-probe from anywhere before the command '--'."""
+def split_global(argv: list[str]) -> tuple[str, str, bool, bool, list[str]]:
+    """Pull --home/--group/--json/--no-probe from anywhere before the command '--'."""
     if "--" in argv:
         cut = argv.index("--")
         head, tail = argv[:cut], argv[cut:]
     else:
         head, tail = list(argv), []
     home = DEFAULT_HOME
+    group = (os.environ.get("COORD_GROUP") or "").strip()
     as_json = False
     no_probe = False
     rest: list[str] = []
@@ -2204,6 +2330,10 @@ def split_global(argv: list[str]) -> tuple[str, bool, bool, list[str]]:
         item = head[index]
         if item == "--home" and index + 1 < len(head):
             home = head[index + 1]
+            index += 2
+            continue
+        if item == "--group" and index + 1 < len(head):
+            group = head[index + 1]
             index += 2
             continue
         if item == "--json":
@@ -2216,7 +2346,7 @@ def split_global(argv: list[str]) -> tuple[str, bool, bool, list[str]]:
             continue
         rest.append(item)
         index += 1
-    return home, as_json, no_probe, rest + tail
+    return home, group, as_json, no_probe, rest + tail
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2271,6 +2401,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("status")
     sub.add_parser("observe-self")
     sub.add_parser("init")
+    sub.add_parser("groups")
 
     hold = sub.add_parser("hold")
     add_owner(hold)
@@ -2365,15 +2496,59 @@ def main(argv: list[str] | None = None) -> int:
     _utf8_stdio()
     if argv is None:
         argv = sys.argv[1:]
-    home_arg, as_json, no_probe, rest = split_global(list(argv))
+    home_arg, group_arg, as_json, no_probe, rest = split_global(list(argv))
     parser = build_parser()
     args = parser.parse_args(rest)
     args.home = home_arg
+    args.group = group_arg
     args.json = as_json
     args.no_probe = no_probe
-    home = os.path.abspath(args.home)
-    pool = ensure_home(home)
+    root = os.path.abspath(args.home)
+    args.root = root
     args.command = strip_dashdash(getattr(args, "command", None))
+    if args.cmd == "groups":
+        return do_groups(root, args)
+    if legacy_pool_path(root):
+        home, pool = ensure_legacy(root)
+        if args.cmd == "observe-self":
+            return do_observe(home, pool, args)
+        if args.cmd == "init":
+            return do_init(home, pool, args)
+        if args.cmd == "hello":
+            return do_hello(home, pool, args)
+        if args.cmd == "submit":
+            return do_submit(home, pool, args)
+        if args.cmd == "acquire":
+            return do_acquire(home, pool, args)
+        if args.cmd == "wait":
+            return do_wait(home, pool, args)
+        if args.cmd == "renew":
+            return do_renew(home, pool, args)
+        if args.cmd == "release":
+            return do_release(home, pool, args)
+        if args.cmd == "cancel":
+            return do_cancel(home, pool, args)
+        if args.cmd == "extend":
+            return do_extend(home, pool, args)
+        if args.cmd == "status":
+            return do_status(home, pool, args)
+        if args.cmd == "hold":
+            return do_hold(home, pool, args)
+        if args.cmd == "run":
+            return do_run(home, pool, args)
+        if args.cmd == "admin":
+            return dispatch_admin(home, pool, args)
+        parser.error("未知命令")
+        return 1
+    if args.cmd == "observe-self":
+        _group, home, pool = resolve_observe_group(root)
+        args.group = _group
+        return do_observe(home, pool, args)
+    if not args.group:
+        known = " ".join(list_groups(root)) or "（还没有资源池）"
+        raise SystemExit(f"需要 --group。当前有: {known}")
+    home, pool = ensure_group(root, args.group)
+    args.group = require_group_name(args.group)
     if args.cmd == "init":
         return do_init(home, pool, args)
     if args.cmd == "hello":
@@ -2394,8 +2569,6 @@ def main(argv: list[str] | None = None) -> int:
         return do_extend(home, pool, args)
     if args.cmd == "status":
         return do_status(home, pool, args)
-    if args.cmd == "observe-self":
-        return do_observe(home, pool, args)
     if args.cmd == "hold":
         return do_hold(home, pool, args)
     if args.cmd == "run":
