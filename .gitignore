@@ -1,4 +1,6 @@
 admin.token
+/lease-notify/*
+!/lease-notify/config.example.json
 __pycache__/
 *.pyc
 .pytest_cache/

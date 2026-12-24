@@ -1,0 +1,5 @@
+{
+  "host": "notify.example.com",
+  "cert_pem": "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n",
+  "token_file": "token"
+}

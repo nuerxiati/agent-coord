@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Scheduler and ledger tests. They do not touch the real servers."""
 
+import json
 import os
 import shutil
 import subprocess
@@ -10,7 +11,7 @@ import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from io import StringIO
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -543,6 +544,169 @@ class LedgerCliTest(unittest.TestCase):
             if task.get("owner") == owner and task.get("state") == "pending":
                 task["submitted_at"] = when
                 coord.atomic_write(os.path.join(self.home, "tasks", task["id"] + ".json"), task)
+
+    def test_email_only_on_new_grant_outside_lock(self):
+        address = "user+test@h-partners.com"
+        locks = []
+        with patch.object(coord, "notify_grant", side_effect=lambda *_: locks.append(Path(self.home, "lock").exists())) as notify:
+            _, output = self.run_cmd("--json", "submit", "--owner", "a", "--purpose", "test",
+                                     "--hours", "1", "--email", address)
+            self.assertNotIn(address, output)
+            self.mark(busy=[h["id"] for h in _hosts()])
+            self.assertEqual(self.run_cmd("acquire", "--owner", "a")[0], 2)
+            notify.assert_not_called()
+            self.mark()
+            code, output = self.run_cmd("--json", "wait", "--owner", "a", "--timeout", "0")
+            self.assertEqual(code, 0)
+            self.assertNotIn(address, output)
+            self.assertEqual(self.run_cmd("acquire", "--owner", "a")[0], 0)
+            lease = coord.list_json(os.path.join(self.home, "leases"))[0]
+            self.assertEqual(self.run_cmd("renew", "--owner", "a", "--lease", lease["id"])[0], 0)
+            notify.assert_called_once_with(address, lease)
+            self.assertEqual(locks, [False])
+            self.assertNotIn("email", coord.list_json(os.path.join(self.home, "tasks"))[0])
+
+    def test_no_email_by_default(self):
+        with patch.object(coord, "notify_grant") as notify:
+            self.run_cmd("submit", "--owner", "a", "--purpose", "test", "--hours", "1")
+            self.assertEqual(self.run_cmd("acquire", "--owner", "a")[0], 0)
+            notify.assert_not_called()
+
+    def test_cancel_removes_email(self):
+        self.run_cmd("submit", "--owner", "a", "--purpose", "test", "--hours", "1", "--email", "a@huawei.com")
+        task = coord.list_json(os.path.join(self.home, "tasks"))[0]
+        self.run_cmd("cancel", "--owner", "a", "--task", task["id"])
+        self.assertNotIn("email", coord.list_json(os.path.join(self.home, "history", "tasks"))[0])
+
+    def test_reject_invalid_email_before_submission(self):
+        for address in ("bad", "a@huawei.com,b@huawei.com", "a@huawei.com\nBcc: b@huawei.com",
+                        "a..b@huawei.com", "a@huawei.co", "a@sub.huawei.com", "a@h-partners.com.example.org"):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                self.run_cmd("submit", "--owner", "a", "--purpose", "test", "--hours", "1", "--email", address)
+        self.assertFalse(coord.list_json(os.path.join(self.home, "tasks")))
+
+    def test_run_explains_allowed_domains_before_submission(self):
+        errors = StringIO()
+        with redirect_stderr(errors), self.assertRaises(SystemExit):
+            self.run_cmd("run", "--owner", "a", "--purpose", "test", "--hours", "1",
+                         "--email", "a@example.org", "--", "dummy")
+        self.assertIn("@huawei.com", errors.getvalue())
+        self.assertIn("@h-partners.com", errors.getvalue())
+        self.assertFalse(coord.list_json(os.path.join(self.home, "tasks")))
+
+    def test_revalidate_previously_queued_recipient(self):
+        errors = StringIO()
+        with patch.object(coord.http.client, "HTTPSConnection") as https, \
+                patch.object(coord.atexit, "register") as register, redirect_stderr(errors):
+            coord.notify_grant("private@example.org", {"id": "lease-1", "hosts": [{}]})
+            register.call_args[0][0]()
+        https.assert_not_called()
+        self.assertIn("@huawei.com", errors.getvalue())
+        self.assertNotIn("private@example.org", errors.getvalue())
+
+    def test_run_notifies_relay(self):
+        with patch.object(coord, "send_lease_email") as send, \
+                patch.object(coord.atexit, "register") as register, patch.object(coord, "hold_until_done"):
+            self.run_cmd("run", "--owner", "a", "--purpose", "private", "--hours", "1",
+                         "--email", "a@huawei.com", "--", "dummy")
+            register.call_args[0][0]()
+            lease = coord.list_json(os.path.join(self.home, "leases"))[0]
+            send.assert_called_once_with("a@huawei.com", lease)
+
+    def relay_config(self):
+        directory = Path(self.home, "lease-notify")
+        directory.mkdir()
+        path = directory / "config.json"
+        token = directory / "token"
+        path.write_text(json.dumps({"host": "relay.example.org", "cert_pem": "public certificate",
+                                    "token_file": token.name}), encoding="utf8")
+        config_patch = patch.object(coord, "NOTIFY_CONFIG", str(path))
+        config_patch.start()
+        self.addCleanup(config_patch.stop)
+        return path, token
+
+    def test_relay_template_matches_repository_layout(self):
+        config = Path(coord.NOTIFY_CONFIG)
+        self.assertEqual(config, ROOT / "lease-notify" / "config.json")
+        example = json.loads(config.with_name("config.example.json").read_text(encoding="utf8"))
+        self.assertEqual(set(example), {"host", "cert_pem", "token_file"})
+        self.assertEqual(example["token_file"], "token")
+
+    def test_relay_only_sends_fixed_fields(self):
+        _, token_file = self.relay_config()
+        token_file.write_bytes(b"a" * 64 + b"\r\n")
+        lease = {"id": "lease-20261224-010203-aabbcc", "hosts": [{}, {}], "purpose": "private"}
+        errors = StringIO()
+        with patch.object(coord.ssl, "create_default_context") as tls, \
+                patch.object(coord.http.client, "HTTPSConnection") as https, redirect_stderr(errors):
+            client = https.return_value
+            client.getresponse.return_value.status = 429
+            coord.send_lease_email("User@HUAWEI.COM", lease)
+            tls.assert_called_once_with(cadata="public certificate")
+            https.assert_called_once_with("relay.example.org", port=443, timeout=5, context=tls.return_value)
+            method, path, body, headers = client.request.call_args[0]
+            self.assertEqual((method, path), ("POST", "/v1/lease"))
+            self.assertEqual(headers["Content-Type"], "application/json")
+            self.assertEqual(headers["Authorization"], "Bearer " + "a" * 64)
+            self.assertNotIn("a" * 64, errors.getvalue())
+            self.assertEqual(json.loads(body), {"email": "User@huawei.com", "lease_id": lease["id"], "nodes": 2})
+            self.assertIn("429", errors.getvalue())
+            client.close.assert_called_once()
+
+    def test_relay_rejects_missing_or_malformed_token_before_connect(self):
+        _, path = self.relay_config()
+        with patch.object(coord.ssl, "create_default_context"), patch.object(coord.http.client, "HTTPSConnection") as https:
+            with self.assertRaises(FileNotFoundError):
+                coord.send_lease_email("test@huawei.com", {})
+            for raw in (b"bad-token", b"a" * 65, b"a" * 64 + b"\n\nextra", b"a" * 64 + b"\r\nextra"):
+                path.write_bytes(raw)
+                with self.assertRaises(ValueError):
+                    coord.send_lease_email("test@huawei.com", {})
+            https.assert_not_called()
+
+    def test_missing_or_incomplete_shared_config_skips_notification(self):
+        config, _ = self.relay_config()
+        config.unlink()
+        with patch.object(coord.http.client, "HTTPSConnection") as https:
+            for raw in (None, "bad json", "{}", '{"host": "example.org", "token_file": "/token"}'):
+                if raw is not None:
+                    config.write_text(raw, encoding="utf8")
+                errors = StringIO()
+                with redirect_stderr(errors):
+                    coord.send_lease_email("user@huawei.com", {})
+                self.assertIn("配置缺失或无效", errors.getvalue())
+            https.assert_not_called()
+
+    def test_invalid_certificate_does_not_connect(self):
+        self.relay_config()
+        with patch.object(coord.http.client, "HTTPSConnection") as https:
+            with self.assertRaises(coord.ssl.SSLError):
+                coord.send_lease_email("user@huawei.com", {})
+            https.assert_not_called()
+
+    def test_relay_reloads_shared_config_on_next_grant(self):
+        path, token = self.relay_config()
+        lease = {"id": "lease-1", "hosts": [{}]}
+        with patch.object(coord.ssl, "create_default_context") as tls, patch.object(coord.http.client, "HTTPSConnection") as https:
+            https.return_value.getresponse.return_value.status = 204
+            for key in ("a", "b"):
+                token.write_bytes((key * 64).encode("ascii") + (b"\n" if key == "a" else b""))
+                path.write_text(json.dumps({"host": key + ".example.org", "cert_pem": key, "token_file": str(token)}))
+                coord.send_lease_email("user@huawei.com", lease)
+                tls.assert_called_with(cadata=key)
+                self.assertEqual(https.call_args[0][0], key + ".example.org")
+                headers = https.return_value.request.call_args[0][3]
+                self.assertEqual(headers["Authorization"], "Bearer " + key * 64)
+
+    def test_email_failure_does_not_change_grant(self):
+        errors = StringIO()
+        with patch.object(coord, "send_lease_email", side_effect=TimeoutError("sensitive")), \
+                patch.object(coord.atexit, "register") as register, redirect_stderr(errors):
+            self.run_cmd("submit", "--owner", "a", "--purpose", "test", "--hours", "1", "--email", "a@huawei.com")
+            self.assertEqual(self.run_cmd("acquire", "--owner", "a")[0], 0)
+            register.call_args[0][0]()
+        self.assertIn("TimeoutError", errors.getvalue())
+        self.assertNotIn("sensitive", errors.getvalue())
 
     def test_submit_records_requested_hosts(self):
         code, _ = self.run_cmd(

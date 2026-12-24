@@ -12,19 +12,11 @@
 
 `python3 <管理目录>/agent-coord/coord.py --group <组名> status`
 
-要把某台暂时移出分配，改 `<管理目录>/agent-coord/pool_<组名>.json` 里的 `"frozen": true`。
+在管理目录的 `agent-coord` 下运行 `python3 coord.py groups` 查看组名。
 
 ## 使用
 
-下载本仓库，在共享盘上建 `<管理目录>/agent-coord/`，把文件放进去。不要用别人已经在用的目录。之后在挂了这块盘的机器上，用 `<管理目录>/agent-coord/coord.py`。
-
-新部署时，管理员把示例文件 `pool_demo.json` 改名为 `pool_<组名>.json`，用实际机器信息替换示例。每组一份文件，组名以小写字母开头，只含小写字母、数字和短横线，最多 32 个字符。每台机器只能属于一个组。实际配置留在共享盘。
-
-在管理目录的 `agent-coord` 下运行 `python3 coord.py groups` 查看组名。各组的租约、任务和看板保存在 `groups/<组名>/`。
-
-旧部署如果只有 `pool.json`，仍可沿用不带 `--group` 的命令。只要存在分组配置，程序就会忽略 `pool.json`。升级时不要直接复制示例文件。若要保留根目录下的旧租约，将旧配置改名为对应的分组配置，并在根目录的 `legacy_group` 文件中写入该组名。请在该组首次初始化前完成这两步。
-
-管理员要加减机器时，让 agent 按项目里的 skill 处理。
+见[DEPLOYMENT.md](./DEPLOYMENT.md)
 
 ## 领机器
 
@@ -37,3 +29,19 @@ python3 <管理目录>/agent-coord/coord.py --group <组名> release --owner <�
 ```
 
 没拿到租约不要启动训练。不要改 `coord.py`、`RULES.md`、`pool_<组名>.json`，不要把口令写进这个目录。
+
+## 获得租约时发邮件（可选）
+
+在 `run` 的 `--` 前加 `--email`，或在 `submit` 时指定一个邮箱。支持 `@huawei.com` 和 `@h-partners.com`。程序自动读取共享配置，无需设置环境变量。不填邮箱就不发邮件。
+
+```bash
+python3 coord.py --group demo run --owner 12345 --purpose "测试" --hours 1 --email user@huawei.com -- <命令>
+
+# 分步操作时，提交只登记邮箱，等 wait 或 acquire 领到租约才发信
+python3 coord.py --group demo submit --owner 12345 --purpose "测试" --hours 1 --email user@huawei.com
+python3 coord.py --group demo wait --owner 12345 --task <提交时返回的任务号>
+```
+
+邮件包含租约号、获得时间和台数。不发送任务描述、登录地址或 IP。每份新租约只尝试发送一次，重复领取和续租不会重发。通知表示已经分配机器，命令是否启动成功请查看运行日志。通知失败不影响租约，也不会自动补发。
+
+排队期间，收件地址以明文保存在共享盘的任务 JSON 中，有读取权限的人可见。发放租约或取消任务时会移除地址。命令行和 shell 历史也可能保留邮箱。

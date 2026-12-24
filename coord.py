@@ -19,8 +19,10 @@ drop a running job, and a dead agent does not keep the machine overnight.
 from __future__ import annotations
 
 import argparse
+import atexit
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import random
@@ -28,14 +30,19 @@ import re
 import secrets
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_HOME = os.environ.get("COORD_HOME", SCRIPT_DIR)
+NOTIFY_CONFIG = os.path.join(SCRIPT_DIR, "lease-notify", "config.json")
+EMAIL_DOMAINS = ("huawei.com", "h-partners.com")
+EMAIL_HINT = "请填写单个有效邮箱，仅支持 " + " 和 ".join("@" + domain for domain in EMAIL_DOMAINS)
 
 DIRS = (
     "agents",
@@ -886,6 +893,8 @@ def load_world(home: str, pool: dict) -> dict:
 
 def archive(home: str, kind: str, row: dict) -> None:
     row = dict(row)
+    if kind == "tasks":
+        row.pop("email", None)
     row["archived_at"] = iso(now_utc())
     dest = os.path.join(home, "history", kind, row["id"] + ".json")
     atomic_write(dest, row)
@@ -1464,7 +1473,69 @@ def requested_host_ids(pool: dict, text: str) -> list[str]:
     return found
 
 
-def do_submit(home: str, pool: dict, args) -> int:
+def email_address(value: str) -> str:
+    local, _, domain = value.partition("@")
+    domain = domain.lower()
+    if (domain not in EMAIL_DOMAINS or len(local) > 64
+            or not re.fullmatch(r"[A-Za-z0-9_+%'-]+(?:\.[A-Za-z0-9_+%'-]+)*", local)):
+        raise argparse.ArgumentTypeError(EMAIL_HINT)
+    return f"{local}@{domain}"
+
+
+def send_lease_email(recipient: str, lease: dict) -> None:
+    recipient = email_address(recipient)
+    # Reload on every grant so certificate and token rotations apply to queued jobs.
+    config = read_json(NOTIFY_CONFIG) or {}
+    if not all(isinstance(config.get(key), str) and config[key].strip()
+               for key in ("host", "cert_pem", "token_file")):
+        print("租约已发放，邮件通知配置缺失或无效，请联系管理员", file=sys.stderr)
+        return
+    context = ssl.create_default_context(cadata=config["cert_pem"])
+    token_path = os.path.join(os.path.dirname(NOTIFY_CONFIG), config["token_file"])
+    # Read one byte beyond the longest valid file (64 hex digits plus CRLF).
+    with open(token_path, "rb") as f:
+        match = re.fullmatch(rb"([0-9a-f]{64})(?:\r?\n)?", f.read(67))
+    if not match:
+        raise ValueError("Invalid notification token")
+    token = match.group(1).decode("ascii")
+    client = http.client.HTTPSConnection(config["host"], port=443, timeout=5, context=context)
+    body = json.dumps({"email": recipient, "lease_id": lease["id"], "nodes": len(lease["hosts"])})
+    try:
+        client.request("POST", "/v1/lease", body, {"Content-Type": "application/json",
+                                                  "Authorization": "Bearer " + token})
+        status = client.getresponse().status
+        if status != 204:
+            print(f"租约通知服务返回 HTTP {status}，本次未确认发信", file=sys.stderr)
+    finally:
+        client.close()
+
+
+def notify_grant(recipient: str, lease: dict) -> None:
+    # Never hold the scheduler lock or delay starting the job for mail delivery.
+    def deliver():
+        try:
+            send_lease_email(recipient, lease)
+        except argparse.ArgumentTypeError as exc:
+            print(f"租约已发放，未发送通知。{exc}", file=sys.stderr)
+        except Exception as exc:
+            # Avoid logging addresses or server-supplied text.
+            print(f"租约已发放，邮件通知失败（{type(exc).__name__}）", file=sys.stderr)
+
+    def finish():
+        worker.join(timeout=5)
+        if worker.is_alive():
+            print("租约已发放，邮件发送超时，投递状态未知", file=sys.stderr)
+
+    worker = threading.Thread(target=deliver, daemon=True)
+    try:
+        worker.start()
+    except RuntimeError:
+        print("租约已发放，无法启动邮件通知线程", file=sys.stderr)
+        return
+    atexit.register(finish)
+
+
+def submit_task(home: str, pool: dict, args) -> str:
     owner = require_owner(args.owner)
     purpose = clean_text(args.purpose or "", 200)
     if not purpose:
@@ -1498,6 +1569,8 @@ def do_submit(home: str, pool: dict, args) -> int:
         "state": "pending",
         "lease_id": None,
     }
+    if args.email:
+        task["email"] = args.email
     with with_lock(home, pool):
         atomic_write(os.path.join(home, "tasks", task["id"] + ".json"), task)
         append_event(
@@ -1510,7 +1583,13 @@ def do_submit(home: str, pool: dict, args) -> int:
             hosts=host_ids,
             purpose=purpose,
         )
+    task.pop("email", None)
     emit({"kind": "submit", "message": f"TASK {task['id']}", "task": task}, args.json)
+    return task["id"]
+
+
+def do_submit(home: str, pool: dict, args) -> int:
+    submit_task(home, pool, args)
     return 0
 
 
@@ -1570,10 +1649,15 @@ def try_acquire(home: str, pool: dict, owner: str, agent_id: str, task_id: str |
             world.get("reservations") or [],
         )
         if decision["action"] != "grant":
+            if "ahead" in decision:
+                decision["ahead"] = {k: v for k, v in decision["ahead"].items() if k != "email"}
             return {"waiting": True, "reason": decision["reason"], "message": explain_wait(decision), "decision": decision}
+        recipient = task.pop("email", None)
         lease = grant(home, world, task, decision, now)
         touch_agent(home, owner, agent_id, task.get("purpose") or "", "holding", task["id"])
-        return {"granted": True, "lease": lease, "task": task}
+    if recipient:
+        notify_grant(recipient, lease)
+    return {"granted": True, "lease": lease, "task": task}
 
 
 def do_acquire(home: str, pool: dict, args) -> int:
@@ -1842,6 +1926,7 @@ def do_run(home: str, pool: dict, args) -> int:
     agent_id = sanitize_id(args.agent_id or default_agent_id(), "agent")
     submit_args = argparse.Namespace(
         owner=owner,
+        email=args.email,
         purpose=args.purpose,
         nodes=args.nodes,
         hours=args.hours,
@@ -1849,8 +1934,8 @@ def do_run(home: str, pool: dict, args) -> int:
         agent_id=agent_id,
         json=False,
     )
-    do_submit(home, pool, submit_args)
-    result = poll_for_grant(home, pool, args, owner, agent_id, None, args.purpose)
+    task_id = submit_task(home, pool, submit_args)
+    result = poll_for_grant(home, pool, args, owner, agent_id, task_id, args.purpose)
     if not result.get("granted"):
         return 2
     lease = result["lease"]
@@ -2367,6 +2452,7 @@ def build_parser() -> argparse.ArgumentParser:
     submit.add_argument("--nodes", type=int, default=None)
     submit.add_argument("--hosts", default="", help="仅当用户点名机器时使用；ssh、node_ip 或名字，逗号分隔")
     submit.add_argument("--hours", type=float, required=True)
+    submit.add_argument("--email", type=email_address, help="获得租约时发邮件。" + EMAIL_HINT)
 
     acquire = sub.add_parser("acquire")
     add_owner(acquire)
@@ -2414,6 +2500,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--nodes", type=int, default=None)
     run.add_argument("--hosts", default="", help="仅当用户点名机器时使用；ssh、node_ip 或名字，逗号分隔")
     run.add_argument("--hours", type=float, required=True)
+    run.add_argument("--email", type=email_address, help="获得租约时发邮件。" + EMAIL_HINT)
     run.add_argument("--timeout", type=float, default=3600)
     run.add_argument("--poll", type=float, default=20)
     run.add_argument("--detach", action="store_true")
