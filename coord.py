@@ -760,8 +760,7 @@ def decide(
             moment = ready_for_task(host, item, occ_leases, observed, reservations, now, observe_ttl)
             if free_now(moment, now):
                 found.append(host)
-        wanted = task_host_ids(item)
-        if wanted and len(found) < len(wanted):
+        if task_host_ids(item) and len(found) < int(item.get("nodes") or 1):
             return []
         return found
 
@@ -1454,7 +1453,11 @@ def render_board(world: dict, now: datetime) -> str:
         if wanted:
             by_id = {host["id"]: host for host in world["hosts"]}
             ips = [by_id[item]["node_ip"] for item in wanted if item in by_id]
-            text += f"  指定 {','.join(ips)}"
+            need = int(task.get("nodes") or 1)
+            if need < len(wanted):
+                text += f"  候选 {','.join(ips)} 任选 {need} 台"
+            else:
+                text += f"  指定 {','.join(ips)}"
         return text
 
     lines.append("排队（正在领取）")
@@ -1755,9 +1758,9 @@ def submit_task(home: str, pool: dict, args) -> str:
         raise SystemExit("必须用 --purpose 写清这件任务，别人要靠它判断要不要让路")
     host_ids = requested_host_ids(pool, getattr(args, "hosts", "") or "")
     if host_ids:
-        if args.nodes not in (None, len(host_ids)):
-            raise SystemExit("--nodes 要和 --hosts 的台数一致")
-        nodes = len(host_ids)
+        nodes = len(host_ids) if args.nodes is None else int(args.nodes)
+        if nodes < 1 or nodes > len(host_ids):
+            raise SystemExit("--nodes 必须在 1 到 --hosts 的台数之间")
     else:
         nodes = 1 if args.nodes is None else int(args.nodes)
     hours = float(args.hours)
@@ -2665,7 +2668,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_owner(submit)
     submit.add_argument("--purpose", required=True)
     submit.add_argument("--nodes", type=int, default=None)
-    submit.add_argument("--hosts", default="", help="仅当用户点名机器时使用；ssh、node_ip 或名字，逗号分隔")
+    submit.add_argument("--hosts", default="", help="仅当用户点名机器时使用；ssh、node_ip 或名字，逗号分隔；--nodes 小于列表台数时任选 N 台")
     submit.add_argument("--hours", type=float, required=True)
     submit.add_argument("--email", type=email_address, help="获得租约时发邮件。" + EMAIL_HINT)
 
@@ -2713,7 +2716,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_owner(run)
     run.add_argument("--purpose", required=True)
     run.add_argument("--nodes", type=int, default=None)
-    run.add_argument("--hosts", default="", help="仅当用户点名机器时使用；ssh、node_ip 或名字，逗号分隔")
+    run.add_argument("--hosts", default="", help="仅当用户点名机器时使用；ssh、node_ip 或名字，逗号分隔；--nodes 小于列表台数时任选 N 台")
     run.add_argument("--hours", type=float, required=True)
     run.add_argument("--email", type=email_address, help="获得租约时发邮件。" + EMAIL_HINT)
     run.add_argument("--timeout", type=float, default=3600)

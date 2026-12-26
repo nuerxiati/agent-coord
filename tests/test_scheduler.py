@@ -154,6 +154,33 @@ class DecideTest(unittest.TestCase):
         self.assertEqual(decision["action"], "grant")
         self.assertEqual([host["id"] for host in decision["hosts"]], ["rack09os5", "rack09os1"])
 
+    def test_candidate_subset_picks_free_one_in_requested_order(self):
+        task = _task("pick", "a", "a1", 1, 1, self.now, 10)
+        task["host_ids"] = ["rack09os5", "rack09os1"]
+        decision = self.decide(task, [task])
+        self.assertEqual(decision["action"], "grant")
+        self.assertEqual([host["id"] for host in decision["hosts"]], ["rack09os5"])
+
+        decision = self.decide(task, [task], busy=("rack09os5",))
+        self.assertEqual(decision["action"], "grant")
+        self.assertEqual([host["id"] for host in decision["hosts"]], ["rack09os1"])
+
+    def test_candidate_subset_never_uses_hosts_outside_candidates(self):
+        task = _task("pick", "a", "a1", 1, 1, self.now, 10)
+        task["host_ids"] = ["rack09os1", "rack09os5"]
+        decision = self.decide(task, [task], busy=("rack09os1", "rack09os5"))
+        self.assertEqual(decision["action"], "wait")
+        self.assertEqual(decision["reason"], "insufficient")
+        self.assertEqual(decision["need"], 1)
+
+    def test_candidate_subset_still_waits_for_enough_candidates(self):
+        task = _task("pick", "a", "a1", 2, 1, self.now, 10)
+        task["host_ids"] = ["rack09os1", "rack09os5", "rack09os6"]
+        decision = self.decide(task, [task], busy=("rack09os1", "rack09os6"))
+        self.assertEqual(decision["action"], "wait")
+        self.assertEqual(decision["reason"], "insufficient")
+        self.assertEqual([host["id"] for host in self.decide(_task("g", "b", "b1", 1, 1, self.now), [_task("g", "b", "b1", 1, 1, self.now)], busy=("rack09os1", "rack09os5", "rack09os6"))["hosts"]], ["rack09os7"])
+
     def test_other_requests_leave_a_specified_machine(self):
         pin = _task("pin", "a", "a1", 1, 2, self.now, 60)
         pin["host_ids"] = ["rack09os1"]
@@ -728,6 +755,22 @@ class LedgerCliTest(unittest.TestCase):
         self.assertEqual(task["nodes"], 2)
         with self.assertRaises(SystemExit):
             self.run_cmd("submit", "--owner", "a", "--agent-id", "a1", "--purpose", "missing", "--hosts", "10.0.0.9", "--hours", "1")
+
+    def test_submit_candidate_hosts_with_fewer_nodes(self):
+        code, text = self.run_cmd(
+            "submit", "--owner", "a", "--agent-id", "a1", "--purpose", "one of two",
+            "--hosts", "192.168.10.11,192.168.10.15", "--nodes", "1", "--hours", "1",
+        )
+        self.assertEqual(code, 0, text)
+        task = coord.list_json(os.path.join(self.home, "tasks"))[0]
+        self.assertEqual(task["host_ids"], ["rack09os1", "rack09os5"])
+        self.assertEqual(task["nodes"], 1)
+        for bad_nodes in ("0", "3"):
+            with self.assertRaises(SystemExit):
+                self.run_cmd(
+                    "submit", "--owner", "a", "--agent-id", "a1", "--purpose", "bad",
+                    "--hosts", "192.168.10.11,192.168.10.15", "--nodes", bad_nodes, "--hours", "1",
+                )
 
     def test_queue_grant_release(self):
         self.assertEqual(self.run_cmd("submit", "--owner", "a", "--agent-id", "a1", "--purpose", "first", "--nodes", "1", "--hours", "1")[0], 0)
