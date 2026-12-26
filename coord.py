@@ -36,6 +36,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -205,7 +206,11 @@ def load_pool(home: str) -> dict:
     path = getattr(load_pool, "path", None)
     if not path:
         raise SystemExit("缺少资源池路径")
-    return load_pool_file(path)
+    pool = load_pool_file(path)
+    pool["__root"] = os.path.dirname(os.path.abspath(path))
+    base = os.path.basename(path)
+    pool["__group"] = base[5:-5] if base.startswith("pool_") and base.endswith(".json") else None
+    return pool
 
 
 def legacy_pool_path(root: str) -> str | None:
@@ -223,7 +228,10 @@ def ensure_legacy(root: str) -> tuple[str, dict]:
     for rel in DIRS:
         os.makedirs(os.path.join(root, rel), exist_ok=True)
     load_pool.path = path
-    return root, load_pool_file(path)
+    pool = load_pool_file(path)
+    pool["__root"] = root
+    pool["__group"] = None
+    return root, pool
 
 
 def ensure_group(root: str, group: str) -> tuple[str, dict]:
@@ -232,12 +240,16 @@ def ensure_group(root: str, group: str) -> tuple[str, dict]:
     if not os.path.isfile(path):
         known = " ".join(list_groups(root)) or "（还没有资源池）"
         raise SystemExit(f"没有这个组: {group}。当前有: {known}")
+    pool = load_pool_file(path)
+    validate_candidate_pool(root, group, pool)
     home = group_home(root, group)
     os.makedirs(home, exist_ok=True)
     for rel in DIRS:
         os.makedirs(os.path.join(home, rel), exist_ok=True)
     load_pool.path = path
-    return home, load_pool_file(path)
+    pool["__root"] = root
+    pool["__group"] = group
+    return home, pool
 
 
 def other_group_host(root: str, group: str, key: str) -> str | None:
@@ -248,6 +260,65 @@ def other_group_host(root: str, group: str, key: str) -> str | None:
         if find_host(pool, key):
             return other
     return None
+
+
+def pool_has_shared(pool: dict) -> bool:
+    return any(bool(host.get("shared")) for host in pool.get("hosts") or [])
+
+
+def _same_machine(entry_a: dict, entry_b: dict) -> bool:
+    return (
+        entry_a.get("id") == entry_b.get("id")
+        and entry_a.get("ssh") == entry_b.get("ssh")
+        and entry_a.get("node_ip") == entry_b.get("node_ip")
+    )
+
+
+def _matching_entries(pool: dict, host: dict) -> list[dict]:
+    keys = {host.get("id"), host.get("ssh"), host.get("node_ip")} - {None, ""}
+    found = []
+    for item in pool.get("hosts") or []:
+        values = {item.get("id"), item.get("ssh"), item.get("node_ip")} - {None, ""}
+        if keys & values:
+            found.append(item)
+    return found
+
+
+def validate_candidate_pool(root: str, group: str, pool: dict) -> None:
+    """A host may appear in several pools only when every copy sets shared=true with identical ids/ips."""
+    for other in list_groups(root):
+        if other == group:
+            continue
+        other_pool = load_pool_file(pool_path(root, other))
+        for host in pool.get("hosts") or []:
+            for match in _matching_entries(other_pool, host):
+                if not host.get("shared") or not match.get("shared") or not _same_machine(host, match):
+                    raise SystemExit(
+                        f"{host.get('id')} 同时出现在 {group} 和 {other} 的资源池里。"
+                        "要跨组共用，必须两边都写 shared: true 且 id、ssh、node_ip 完全一致。"
+                    )
+
+
+def shared_observation_groups(root: str) -> list[tuple[str, str, dict]]:
+    """All groups whose pool contains this machine. Multiple matches require shared=true everywhere."""
+    matches = []
+    for group in list_groups(root):
+        pool = load_pool_file(pool_path(root, group))
+        host = match_self(pool)
+        if host is not None:
+            matches.append((group, pool, host))
+    if not matches:
+        raise SystemExit("这台机器不在任何资源池里，拒绝写入观测")
+    if len(matches) > 1:
+        first = matches[0][2]
+        if not all(entry.get("shared") and _same_machine(first, entry) for _g, _p, entry in matches):
+            names = " ".join(g for g, _p, _h in matches)
+            raise SystemExit("这台机器出现在多个资源池里，但只有都标记 shared: true 才能共用: " + names)
+    targets = []
+    for group, _pool, _host in matches:
+        home, pool = ensure_group(root, group)
+        targets.append((group, home, pool))
+    return targets
 
 
 def append_event(home: str, kind: str, **fields) -> None:
@@ -262,8 +333,8 @@ def append_event(home: str, kind: str, **fields) -> None:
 class DirLock:
     """mkdir lock. NFS flock is not reliable; mkdir is atomic."""
 
-    def __init__(self, home: str, stale_sec: float, wait_sec: float):
-        self.path = os.path.join(home, "lock")
+    def __init__(self, home: str, stale_sec: float, wait_sec: float, name: str = "lock"):
+        self.path = os.path.join(home, name)
         self.meta = os.path.join(self.path, "owner.json")
         self.stale_sec = stale_sec
         self.wait_sec = wait_sec
@@ -391,6 +462,13 @@ def owners_holding(leases: list[dict], now: datetime) -> set[str]:
     return found
 
 
+def lease_covers_host(lease: dict, host_id: str, ssh: str | None = None, node_ip: str | None = None) -> bool:
+    for host in lease.get("hosts") or []:
+        if host.get("id") == host_id or (ssh and host.get("ssh") == ssh) or (node_ip and host.get("node_ip") == node_ip):
+            return True
+    return False
+
+
 def lease_covering(leases: list[dict], host_id: str, now: datetime) -> dict | None:
     for lease in leases:
         if not lease_active(lease, now):
@@ -398,6 +476,15 @@ def lease_covering(leases: list[dict], host_id: str, now: datetime) -> dict | No
         for host in lease.get("hosts") or []:
             if host.get("id") == host_id:
                 return lease
+    return None
+
+
+def active_lease_covering(leases: list[dict], host: dict, now: datetime) -> dict | None:
+    for lease in leases:
+        if not lease_active(lease, now):
+            continue
+        if lease_covers_host(lease, host["id"], host.get("ssh"), host.get("node_ip")):
+            return lease
     return None
 
 
@@ -651,6 +738,7 @@ def decide(
     now: datetime,
     cfg: dict,
     reservations: list[dict] | None = None,
+    extra_leases: list[dict] | None = None,
 ) -> dict:
     """Pure scheduler. Grants this task only, and only if nobody ahead should go first."""
     ttl = float(cfg.get("agent_ttl_sec") or 1800)
@@ -659,6 +747,7 @@ def decide(
     cap = float(cfg.get("fairness_cap_sec") or 21600)
     short_hours = float(cfg.get("short_backfill_hours") or 2)
     reservations = reservations or []
+    occ_leases = list(leases) + list(extra_leases or [])
 
     if not agent_alive(task.get("agent_id") or "", agents, now, ttl):
         return {"action": "wait", "reason": "agent_offline", "hosts": [], "backfill": False, "yield_to": []}
@@ -668,7 +757,7 @@ def decide(
     def usable(item: dict) -> list[dict]:
         found = []
         for host in hosts_for_task(item, sched_hosts):
-            moment = ready_for_task(host, item, leases, observed, reservations, now, observe_ttl)
+            moment = ready_for_task(host, item, occ_leases, observed, reservations, now, observe_ttl)
             if free_now(moment, now):
                 found.append(host)
         wanted = task_host_ids(item)
@@ -713,12 +802,17 @@ def decide(
         return {"action": "wait", "reason": "missing", "hosts": [], "backfill": False, "yield_to": []}
 
     need = int(task.get("nodes") or 1)
-    avoid = set()
+    avoid_keys = set()
     for item in pending:
         if item.get("id") == task.get("id"):
             continue
-        avoid.update(task_host_ids(item))
-    avoid.difference_update(task_host_ids(task))
+        avoid_keys.update(task_host_ids(item))
+    own_keys = set(task_host_ids(task))
+    avoid = set()
+    for host in sched_hosts:
+        keys = {host.get("id"), host.get("ssh"), host.get("node_ip")} - {None, ""}
+        if (keys & avoid_keys) and not (keys & own_keys):
+            avoid.add(host["id"])
     ordered = prefer_unspecified(free, avoid)
     if len(ordered) < need:
         return {
@@ -731,9 +825,13 @@ def decide(
             "yield_to": [item.get("id") for item in blocked],
         }
     chosen = ordered[:need]
-    chosen_ids = {host["id"] for host in chosen}
     for ahead in specific_ahead:
-        if chosen_ids.intersection(task_host_ids(ahead)):
+        ahead_keys = set(task_host_ids(ahead))
+        overlaps = any(
+            {host.get("id"), host.get("ssh"), host.get("node_ip")} & ahead_keys
+            for host in chosen
+        )
+        if overlaps:
             return {
                 "action": "wait",
                 "reason": "behind",
@@ -743,7 +841,7 @@ def decide(
                 "yield_to": [],
             }
     if blocked and not backfill_ok(
-        task, blocked, sched_hosts, leases, observed, reservations, now, observe_ttl, short_hours, chosen
+        task, blocked, sched_hosts, occ_leases, observed, reservations, now, observe_ttl, short_hours, chosen
     ):
         return {
             "action": "wait",
@@ -851,11 +949,7 @@ def collect_local_signals() -> tuple[str, str, str]:
     return npu_text, "\n".join(interesting), names
 
 
-def observe_self(home: str, pool: dict) -> dict:
-    host = match_self(pool)
-    if host is None:
-        raise SystemExit("这台机器不在当前资源池里，拒绝写入观测")
-    npu_text, ps_text, containers = collect_local_signals()
+def _build_observation_row(host: dict, npu_text: str, ps_text: str, containers: str) -> dict:
     if "npu-smi" not in npu_text and "Ascend" not in npu_text and "NPU" not in npu_text:
         parsed = {
             "busy": True,
@@ -865,7 +959,7 @@ def observe_self(home: str, pool: dict) -> dict:
         }
     else:
         parsed = parse_observe(npu_text, ps_text, int(host["npus"]))
-    row = {
+    return {
         "v": 1,
         "host_id": host["id"],
         "ssh": host["ssh"],
@@ -874,7 +968,27 @@ def observe_self(home: str, pool: dict) -> dict:
         "containers": containers,
         **parsed,
     }
+
+
+def observe_self(home: str, pool: dict) -> dict:
+    host = match_self(pool)
+    if host is None:
+        raise SystemExit("这台机器不在当前资源池里，拒绝写入观测")
+    npu_text, ps_text, containers = collect_local_signals()
+    row = _build_observation_row(host, npu_text, ps_text, containers)
     atomic_write(os.path.join(home, "observed", host["id"] + ".json"), row)
+    return row
+
+
+def observe_groups(targets: list[tuple[str, str, dict]]) -> dict:
+    """Collect local signals once and write observations to every matching group."""
+    first_host = match_self(targets[0][2])
+    npu_text, ps_text, containers = collect_local_signals()
+    row = {}
+    for _group, home, pool in targets:
+        host = match_self(pool) or first_host
+        row = _build_observation_row(host, npu_text, ps_text, containers)
+        atomic_write(os.path.join(home, "observed", host["id"] + ".json"), row)
     return row
 
 
@@ -1243,7 +1357,8 @@ def render_board(world: dict, now: datetime) -> str:
             continue
         hold = covering_reservation(host["id"], reservations, now)
         later = upcoming_reservation(host["id"], reservations, now)
-        lease = lease_covering(world["leases"], host["id"], now)
+        lease = active_lease_covering(world["leases"], host, now)
+        ext_lease = None if lease else active_lease_covering(world.get("external_leases") or [], host, now)
         obs = world["observed"].get(host["id"])
         fresh = observation_fresh(obs, now, observe_ttl)
         if lease:
@@ -1259,6 +1374,20 @@ def render_board(world: dict, now: datetime) -> str:
                 f"心跳至 {lease.get('expire_at')}  预计结束 {eta}"
             )
             lines.append(f"    任务 {lease.get('purpose') or lease.get('task_id')}")
+            if hold:
+                lines.append(
+                    f"    管理员预留 {hold.get('id')} 至 {cn_clock(hold['until'])} 北京时间。"
+                    "当前租约结束后，这台机器不会再分给其他 agent"
+                )
+        elif ext_lease:
+            other_group = ext_lease.get("_group") or "其他组"
+            eta = ext_lease.get("eta_end") or "-"
+            lines.append(
+                f"[租约中] {host['id']}  ssh={host['ssh']}  node={host['node_ip']}  "
+                f"owner={ext_lease.get('owner')}  来自 {other_group}  lease={ext_lease.get('id')}  "
+                f"心跳至 {ext_lease.get('expire_at')}  预计结束 {eta}"
+            )
+            lines.append(f"    任务 {ext_lease.get('purpose') or ext_lease.get('task_id') or ''}")
             if hold:
                 lines.append(
                     f"    管理员预留 {hold.get('id')} 至 {cn_clock(hold['until'])} 北京时间。"
@@ -1401,6 +1530,12 @@ def refresh_if_needed(home: str, pool: dict, no_probe: bool, *, only_if_free: bo
     if only_if_free and self_host_is_leased(home, pool):
         return
     try:
+        root = pool_root(home, pool)
+        if pool.get("__group"):
+            targets = shared_observation_groups(root)
+            if any(group == pool.get("__group") for group, _h, _p in targets):
+                observe_groups(targets)
+                return
         observe_self(home, pool)
     except (OSError, subprocess.SubprocessError) as exc:
         append_event(home, "probe_error", error=str(exc)[:200])
@@ -1444,6 +1579,84 @@ def with_lock(home: str, pool: dict):
         stale_sec=float(pool.get("lock_stale_sec") or 45),
         wait_sec=float(pool.get("lock_wait_sec") or 30),
     )
+
+
+def pool_root(home: str, pool: dict) -> str:
+    root = pool.get("__root")
+    if root:
+        return root
+    parent = os.path.dirname(os.path.abspath(home))
+    if os.path.basename(parent) == "groups":
+        return os.path.dirname(parent)
+    return home
+
+
+def external_lease_rows(home: str, pool: dict, now: datetime) -> list[dict]:
+    """Active leases from other groups that touch hosts in this pool. Read-only; never archived here."""
+    if not pool_has_shared(pool):
+        return []
+    root = pool_root(home, pool)
+    current_real = os.path.realpath(home)
+    local = pool.get("__group")
+    rows = []
+    seen_homes = set()
+    local_by_key = list(pool.get("hosts") or [])
+    for other in list_groups(root):
+        if other == local:
+            continue
+        try:
+            other_pool = load_pool_file(pool_path(root, other))
+        except SystemExit:
+            continue
+        overlap = False
+        for other_host in other_pool.get("hosts") or []:
+            if not other_host.get("shared"):
+                continue
+            for mine in local_by_key:
+                if mine.get("shared") and _same_machine(mine, other_host):
+                    overlap = True
+                    break
+            if overlap:
+                break
+        if not overlap:
+            continue
+        other_home = group_home(root, other)
+        real = os.path.realpath(other_home)
+        if real == current_real or real in seen_homes:
+            continue
+        seen_homes.add(real)
+        for lease in list_json(os.path.join(other_home, "leases")):
+            if not lease_active(lease, now):
+                continue
+            touches = any(
+                lease_covers_host(lease, mine["id"], mine.get("ssh"), mine.get("node_ip"))
+                for mine in local_by_key
+                if mine.get("shared")
+            )
+            if touches:
+                tagged = dict(lease)
+                tagged["_group"] = other
+                rows.append(tagged)
+    return rows
+
+
+@contextmanager
+def alloc_lock(home: str, pool: dict):
+    """Serialize grants that involve shared hosts across all groups, then take the group lock."""
+    if pool_has_shared(pool):
+        root = pool_root(home, pool)
+        shared = DirLock(
+            root,
+            stale_sec=float(pool.get("lock_stale_sec") or 45),
+            wait_sec=float(pool.get("lock_wait_sec") or 30),
+            name="shared-lock",
+        )
+        with shared:
+            with with_lock(home, pool):
+                yield
+    else:
+        with with_lock(home, pool):
+            yield
 
 
 def do_hello(home: str, pool: dict, args) -> int:
@@ -1615,7 +1828,7 @@ def resolve_task(world: dict, owner: str, task_id: str | None) -> dict:
 def try_acquire(home: str, pool: dict, owner: str, agent_id: str, task_id: str | None, purpose: str) -> dict:
     now = now_utc()
     touch_agent(home, owner, agent_id, purpose, "acquiring", task_id)
-    with with_lock(home, pool):
+    with alloc_lock(home, pool):
         world = load_world(home, pool)
         maintain(home, world, now)
         world = load_world(home, pool)
@@ -1636,6 +1849,7 @@ def try_acquire(home: str, pool: dict, owner: str, agent_id: str, task_id: str |
             return {"waiting": True, "reason": "not_pending", "message": f"任务状态是 {task.get('state')}，不能再申请"}
         world = load_world(home, pool)
         task = find_task(world["tasks"], task["id"]) or task
+        extra_leases = external_lease_rows(home, pool, now)
         decision = decide(
             task,
             world["tasks"],
@@ -1647,6 +1861,7 @@ def try_acquire(home: str, pool: dict, owner: str, agent_id: str, task_id: str |
             now,
             pool,
             world.get("reservations") or [],
+            extra_leases=extra_leases,
         )
         if decision["action"] != "grant":
             if "ahead" in decision:
@@ -1799,13 +2014,14 @@ def do_status(home: str, pool: dict, args) -> int:
         world = load_world(home, pool)
         maintain(home, world, now)
         world = load_world(home, pool)
+        world["external_leases"] = external_lease_rows(home, pool, now)
         board = write_board(home, world, now)
     emit({"kind": "status", "board": board}, args.json)
     return 0
 
 
-def do_observe(home: str, pool: dict, args) -> int:
-    row = observe_self(home, pool)
+def do_observe(home: str, pool: dict, args, targets: list[tuple[str, str, dict]] | None = None) -> int:
+    row = observe_groups(targets) if targets is not None else observe_self(home, pool)
     state = "占用" if row["busy"] else "空闲"
     emit({"kind": "observe", "message": f"OBSERVE {row['host_id']} {state} {row['reason']}", "observed": row}, args.json)
     return 0
@@ -1819,17 +2035,8 @@ def do_groups(root: str, args) -> int:
 
 
 def resolve_observe_group(root: str) -> tuple[str, str, dict]:
-    matches = []
-    for group in list_groups(root):
-        pool = load_pool_file(pool_path(root, group))
-        if match_self(pool) is not None:
-            matches.append(group)
-    if not matches:
-        raise SystemExit("这台机器不在任何资源池里，拒绝写入观测")
-    if len(matches) > 1:
-        raise SystemExit("这台机器出现在多个资源池里: " + " ".join(matches))
-    home, pool = ensure_group(root, matches[0])
-    return matches[0], home, pool
+    targets = shared_observation_groups(root)
+    return targets[0]
 
 
 def lease_child_env(home: str, lease_id: str) -> dict:
@@ -1976,7 +2183,8 @@ def save_pool(home: str, pool: dict) -> None:
     path = getattr(load_pool, "path", None)
     if not path:
         raise SystemExit("缺少资源池路径")
-    atomic_write(path, pool)
+    clean = {key: value for key, value in pool.items() if not key.startswith("__")}
+    atomic_write(path, clean)
 
 
 def admin_file(home: str) -> str:
@@ -2130,22 +2338,25 @@ def do_admin_host_add(home: str, pool: dict, args) -> int:
         pool = load_pool(home)
         if find_host(pool, host_id) or find_host(pool, ssh_addr) or find_host(pool, node_ip):
             raise SystemExit("同名或同地址的机器已经在池里")
+        shared_flag = getattr(args, "shared", False)
         for key in (host_id, ssh_addr, node_ip):
             other = other_group_host(args.root, args.group, key)
-            if other:
-                raise SystemExit(f"{key} 已经在 {other} 的资源池里")
-        pool["hosts"].append(
-            {
-                "id": host_id,
-                "ssh": ssh_addr,
-                "node_ip": node_ip,
-                "user": "root",
-                "npus": npus,
-                "model": clean_text(args.model or "Ascend950DT", 80),
-                "enabled": True,
-                "frozen": False,
-            }
-        )
+            if other and not shared_flag:
+                raise SystemExit(f"{key} 已经在 {other} 的资源池里；跨组共用需要两边都加 --shared")
+        entry = {
+            "id": host_id,
+            "ssh": ssh_addr,
+            "node_ip": node_ip,
+            "user": "root",
+            "npus": npus,
+            "model": clean_text(args.model or "Ascend950DT", 80),
+            "enabled": True,
+            "frozen": False,
+        }
+        if shared_flag:
+            entry["shared"] = True
+        pool["hosts"].append(entry)
+        validate_candidate_pool(args.root, args.group, pool)
         save_pool(home, pool)
         append_event(home, "host_add", owner=owner, host_id=host_id, ssh=ssh_addr, node_ip=node_ip, npus=npus)
     emit({"kind": "host_add", "message": f"HOST_ADDED {host_id}"}, args.json)
@@ -2159,21 +2370,22 @@ def do_admin_host_set(home: str, pool: dict, args) -> int:
         host = find_host(pool, args.id)
         if host is None:
             raise SystemExit(f"没有这台机器: {args.id}")
+        shared_flag = host.get("shared") or getattr(args, "shared", False)
         if args.ssh:
             other = find_host(pool, args.ssh.strip())
             if other and other["id"] != host["id"]:
                 raise SystemExit("这个 SSH 地址已经属于别的机器")
             taken = other_group_host(args.root, args.group, args.ssh.strip())
-            if taken:
-                raise SystemExit(f"{args.ssh.strip()} 已经在 {taken} 的资源池里")
+            if taken and not shared_flag:
+                raise SystemExit(f"{args.ssh.strip()} 已经在 {taken} 的资源池里；跨组共用需要两边都加 --shared")
             host["ssh"] = args.ssh.strip()
         if args.node_ip:
             other = find_host(pool, args.node_ip.strip())
             if other and other["id"] != host["id"]:
                 raise SystemExit("这个训练网地址已经属于别的机器")
             taken = other_group_host(args.root, args.group, args.node_ip.strip())
-            if taken:
-                raise SystemExit(f"{args.node_ip.strip()} 已经在 {taken} 的资源池里")
+            if taken and not shared_flag:
+                raise SystemExit(f"{args.node_ip.strip()} 已经在 {taken} 的资源池里；跨组共用需要两边都加 --shared")
             host["node_ip"] = args.node_ip.strip()
         if args.npus is not None:
             npus = int(args.npus)
@@ -2182,6 +2394,9 @@ def do_admin_host_set(home: str, pool: dict, args) -> int:
             host["npus"] = npus
         if args.model:
             host["model"] = clean_text(args.model, 80)
+        if getattr(args, "shared", False):
+            host["shared"] = True
+        validate_candidate_pool(args.root, args.group, pool)
         save_pool(home, pool)
         append_event(home, "host_set", owner=owner, host_id=host["id"], ssh=host["ssh"], node_ip=host["node_ip"], npus=host.get("npus"))
     emit({"kind": "host_set", "message": f"HOST_SET {host['id']} ssh={host['ssh']} node={host['node_ip']} npus={host.get('npus')}"}, args.json)
@@ -2523,6 +2738,7 @@ def build_parser() -> argparse.ArgumentParser:
     host_add.add_argument("--node-ip", required=True)
     host_add.add_argument("--npus", type=int, default=8)
     host_add.add_argument("--model", default="Ascend950DT")
+    host_add.add_argument("--shared", action="store_true", help="跨组共用机器；需在相关各组的池里都标 shared")
 
     host_set = admin_sub.add_parser("host-set")
     add_owner(host_set)
@@ -2531,6 +2747,7 @@ def build_parser() -> argparse.ArgumentParser:
     host_set.add_argument("--node-ip", default="")
     host_set.add_argument("--npus", type=int, default=None)
     host_set.add_argument("--model", default="")
+    host_set.add_argument("--shared", action="store_true")
 
     host_disable = admin_sub.add_parser("host-disable")
     add_owner(host_disable)
@@ -2628,9 +2845,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("未知命令")
         return 1
     if args.cmd == "observe-self":
-        _group, home, pool = resolve_observe_group(root)
+        targets = shared_observation_groups(root)
+        _group, home, pool = targets[0]
         args.group = _group
-        return do_observe(home, pool, args)
+        return do_observe(home, pool, args, targets=targets)
     if not args.group:
         known = " ".join(list_groups(root)) or "（还没有资源池）"
         raise SystemExit(f"需要 --group。当前有: {known}")

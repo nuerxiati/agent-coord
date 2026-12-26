@@ -4,6 +4,9 @@ admin.token
 __pycache__/
 *.pyc
 .pytest_cache/
+groups/
+pool_rl1.json
+pool_rl2.json
 
 # Local diagnostics and live snapshots from a specific site.
 _live/

@@ -1036,5 +1036,284 @@ class RunLimitedTest(unittest.TestCase):
         self.assertLess(time.time() - started, 8)
 
 
+class SharedHostTest(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.mkdtemp(prefix="coord-shared-")
+        os.environ.pop("COORD_GROUP", None)
+        base = {
+            "version": 1,
+            "heartbeat_sec": 120,
+            "grace_sec": 900,
+            "observe_ttl_sec": 180,
+            "lock_stale_sec": 45,
+            "lock_wait_sec": 10,
+            "agent_ttl_sec": 1800,
+            "fairness_cap_sec": 21600,
+            "short_backfill_hours": 2,
+            "max_hours": 168,
+        }
+        shared_host = {
+            "id": "rack12os6",
+            "ssh": "10.1.1.12",
+            "node_ip": "192.168.1.12",
+            "user": "root",
+            "npus": 8,
+            "model": "Ascend950DT",
+            "frozen": False,
+            "shared": True,
+        }
+        rl1 = dict(base)
+        rl1["hosts"] = [
+            {
+                "id": "rack01os1",
+                "ssh": "10.1.0.1",
+                "node_ip": "192.168.0.1",
+                "user": "root",
+                "npus": 8,
+                "model": "Ascend950DT",
+                "frozen": False,
+            },
+            dict(shared_host),
+        ]
+        rl2 = dict(base)
+        rl2["hosts"] = [
+            {
+                "id": "rack02os1",
+                "ssh": "10.2.0.1",
+                "node_ip": "192.168.2.1",
+                "user": "root",
+                "npus": 8,
+                "model": "Ascend950DT",
+                "frozen": False,
+            },
+            dict(shared_host),
+        ]
+        coord.atomic_write(os.path.join(self.home, "pool_rl1.json"), rl1)
+        coord.atomic_write(os.path.join(self.home, "pool_rl2.json"), rl2)
+        for group in ("rl1", "rl2"):
+            with redirect_stdout(StringIO()):
+                coord.main(["--home", self.home, "--group", group, "init"])
+        self.mark_idle()
+
+    def tearDown(self):
+        shutil.rmtree(self.home, ignore_errors=True)
+
+    def group_home(self, group):
+        return coord.group_home(self.home, group)
+
+    def mark_idle(self, busy=False):
+        now = coord.iso(coord.now_utc())
+        for group in ("rl1", "rl2"):
+            pool = coord.read_json(os.path.join(self.home, f"pool_{group}.json"))
+            for host in pool["hosts"]:
+                is_shared = host.get("shared")
+                host_busy = busy if is_shared else False
+                coord.atomic_write(
+                    os.path.join(self.group_home(group), "observed", host["id"] + ".json"),
+                    {
+                        "v": 1,
+                        "host_id": host["id"],
+                        "ssh": host["ssh"],
+                        "node_ip": host["node_ip"],
+                        "probed_at": now,
+                        "busy": host_busy,
+                        "reason": "npu" if host_busy else "idle",
+                        "idle_npus": 0 if host_busy else 8,
+                    },
+                )
+
+    def run_cmd(self, group, *args):
+        buf = StringIO()
+        with redirect_stdout(buf):
+            code = coord.main(["--home", self.home, "--group", group, "--no-probe", *args])
+        return code, buf.getvalue()
+
+    def run_plain(self, *args):
+        buf = StringIO()
+        with redirect_stdout(buf):
+            code = coord.main(["--home", self.home, *args])
+        return code, buf.getvalue()
+
+    def test_observe_self_writes_all_shared_groups(self):
+        fake_npu = "\n".join(f"No running processes found in NPU {i}" for i in range(8)) + "\n"
+        target_host = {
+            "id": "rack12os6",
+            "ssh": "10.1.1.12",
+            "node_ip": "192.168.1.12",
+            "npus": 8,
+            "shared": True,
+        }
+        with patch("coord.match_self", return_value=target_host), patch(
+            "coord.collect_local_signals", return_value=(fake_npu, "", "")
+        ):
+            code, text = self.run_plain("observe-self")
+        self.assertEqual(code, 0, text)
+        for group in ("rl1", "rl2"):
+            row = coord.read_json(
+                os.path.join(self.group_home(group), "observed", "rack12os6.json")
+            )
+            self.assertFalse(row["busy"])
+            age = (coord.now_utc() - coord.parse_iso(row["probed_at"])).total_seconds()
+            self.assertLess(abs(age), 30)
+
+    def test_unmarked_duplicate_pool_is_rejected(self):
+        pool1 = coord.read_json(os.path.join(self.home, "pool_rl1.json"))
+        pool2 = coord.read_json(os.path.join(self.home, "pool_rl2.json"))
+        for pool in (pool1, pool2):
+            for host in pool["hosts"]:
+                if host["id"] == "rack12os6":
+                    host.pop("shared", None)
+        coord.atomic_write(os.path.join(self.home, "pool_rl1.json"), pool1)
+        coord.atomic_write(os.path.join(self.home, "pool_rl2.json"), pool2)
+        with self.assertRaises(SystemExit):
+            self.run_cmd("rl1", "status")
+        with self.assertRaises(SystemExit):
+            self.run_cmd("rl2", "status")
+
+    def test_cross_group_mutual_exclusion_and_release(self):
+        code, text = self.run_cmd(
+            "rl1", "submit", "--owner", "u1", "--agent-id", "u1a", "--purpose", "rl1 job",
+            "--hosts", "rack12os6", "--hours", "1",
+        )
+        self.assertEqual(code, 0, text)
+        code, text = self.run_cmd(
+            "rl2", "submit", "--owner", "u2", "--agent-id", "u2a", "--purpose", "rl2 job",
+            "--hosts", "rack12os6", "--hours", "1",
+        )
+        self.assertEqual(code, 0, text)
+
+        code, text = self.run_cmd("rl1", "acquire", "--owner", "u1", "--agent-id", "u1a")
+        self.assertEqual(code, 0, text)
+        self.assertIn("GRANTED", text)
+
+        code, text = self.run_cmd("rl2", "acquire", "--owner", "u2", "--agent-id", "u2a")
+        self.assertEqual(code, 2, text)
+        self.assertIn("WAITING", text)
+
+        code, board = self.run_cmd("rl2", "status")
+        self.assertEqual(code, 0)
+        line = next(ln for ln in board.splitlines() if ln.startswith("[") and "rack12os6" in ln)
+        self.assertIn("[租约中]", line)
+        self.assertIn("来自 rl1", line)
+
+        self.assertEqual(len(coord.list_json(os.path.join(self.group_home("rl1"), "leases"))), 1)
+        self.assertEqual(len(coord.list_json(os.path.join(self.group_home("rl2"), "leases"))), 0)
+
+        leases = coord.list_json(os.path.join(self.group_home("rl1"), "leases"))
+        lease_id = leases[0]["id"]
+        code, text = self.run_cmd("rl1", "release", "--owner", "u1", "--lease", lease_id)
+        self.assertEqual(code, 0, text)
+        code, text = self.run_cmd("rl2", "acquire", "--owner", "u2", "--agent-id", "u2a")
+        self.assertEqual(code, 0, text)
+        self.assertIn("GRANTED", text)
+
+        code, board = self.run_cmd("rl1", "status")
+        self.assertIn("来自 rl2", board)
+
+    def test_dead_holder_lease_expires_without_other_group_archiving(self):
+        code, _ = self.run_cmd(
+            "rl2", "submit", "--owner", "u2", "--agent-id", "u2a", "--purpose", "rl2 job",
+            "--hosts", "rack12os6", "--hours", "1",
+        )
+        self.assertEqual(code, 0)
+        code, _ = self.run_cmd("rl2", "acquire", "--owner", "u2", "--agent-id", "u2a")
+        self.assertEqual(code, 0)
+
+        lease_file = coord.list_json(os.path.join(self.group_home("rl2"), "leases"))[0]
+        lease_file["expire_at"] = coord.iso(coord.now_utc() - timedelta(seconds=10))
+        lease_file["state"] = "held"
+        coord.atomic_write(os.path.join(self.group_home("rl2"), "leases", lease_file["id"] + ".json"), lease_file)
+
+        code, _ = self.run_cmd(
+            "rl1", "submit", "--owner", "u1", "--agent-id", "u1a", "--purpose", "rl1 job",
+            "--hosts", "rack12os6", "--hours", "1",
+        )
+        code, text = self.run_cmd("rl1", "acquire", "--owner", "u1", "--agent-id", "u1a")
+        self.assertEqual(code, 0, text)
+        rl2_lease_path = os.path.join(self.group_home("rl2"), "leases", lease_file["id"] + ".json")
+        self.assertTrue(os.path.exists(rl2_lease_path), "other group must not archive or rewrite foreign leases")
+
+    def test_admin_host_add_shared_flag_and_cross_pool_protection(self):
+        pool1 = coord.read_json(os.path.join(self.home, "pool_rl1.json"))
+        pool1["hosts"].append(
+            {
+                "id": "rack00os1", "ssh": "10.9.0.1", "node_ip": "192.168.9.1",
+                "user": "root", "npus": 8, "model": "Ascend950DT", "frozen": False,
+            }
+        )
+        coord.atomic_write(os.path.join(self.home, "pool_rl1.json"), pool1)
+
+        _, text = self.run_cmd("rl2", "admin", "init", "--owner", "admin1")
+        token = next(line.split()[1] for line in text.splitlines() if line.startswith("ADMIN_TOKEN "))
+        os.environ["COORD_ADMIN_TOKEN"] = token
+        try:
+            with self.assertRaises(SystemExit):
+                self.run_cmd(
+                    "rl2", "admin", "host-add", "--owner", "admin1",
+                    "--id", "rack00os1", "--ssh", "10.9.0.1", "--node-ip", "192.168.9.1",
+                )
+        finally:
+            os.environ.pop("COORD_ADMIN_TOKEN", None)
+
+    def test_concurrent_cross_group_acquire_grants_only_one(self):
+        import threading
+
+        results = {}
+        barrier = threading.Barrier(2)
+
+        def worker(group, owner, agent_id):
+            barrier.wait(timeout=5)
+            results[group] = self.run_cmd(group, "acquire", "--owner", owner, "--agent-id", agent_id)[0]
+
+        for group, owner, agent_id in (("rl1", "u1", "u1a"), ("rl2", "u2", "u2a")):
+            self.run_cmd(
+                group, "submit", "--owner", owner, "--agent-id", agent_id,
+                "--purpose", f"{group} job", "--hosts", "rack12os6", "--hours", "1",
+            )
+        t1 = threading.Thread(target=worker, args=("rl1", "u1", "u1a"))
+        t2 = threading.Thread(target=worker, args=("rl2", "u2", "u2a"))
+        t1.start()
+        t2.start()
+        t1.join(timeout=20)
+        t2.join(timeout=20)
+        self.assertEqual(sorted(results.values()), [0, 2], results)
+
+    def test_legacy_bridge_group_reads_shared_leases(self):
+        pool2 = coord.read_json(os.path.join(self.home, "pool_rl2.json"))
+        with open(os.path.join(self.home, "legacy_group"), "w", encoding="utf-8") as fh:
+            fh.write("rl2\n")
+        os.makedirs(os.path.join(self.home, "leases"), exist_ok=True)
+        os.rmdir(os.path.join(self.home, "groups", "rl2", "leases"))
+        now = coord.iso(coord.now_utc())
+        for host in pool2["hosts"]:
+            coord.atomic_write(
+                os.path.join(self.home, "observed", host["id"] + ".json"),
+                {
+                    "v": 1, "host_id": host["id"], "probed_at": now,
+                    "busy": False, "reason": "idle", "idle_npus": 8,
+                },
+            )
+        self.assertEqual(self.group_home("rl2"), self.home)
+
+        code, _ = self.run_cmd(
+            "rl2", "submit", "--owner", "u2", "--agent-id", "u2a", "--purpose", "rl2 bridged",
+            "--hosts", "rack12os6", "--hours", "1",
+        )
+        self.assertEqual(code, 0)
+        code, text = self.run_cmd("rl2", "acquire", "--owner", "u2", "--agent-id", "u2a")
+        self.assertEqual(code, 0, text)
+
+        code, board = self.run_cmd("rl1", "status")
+        self.assertEqual(code, 0)
+        self.assertIn("来自 rl2", board)
+
+        code, _ = self.run_cmd(
+            "rl1", "submit", "--owner", "u1", "--agent-id", "u1a", "--purpose", "rl1 job",
+            "--hosts", "rack12os6", "--hours", "1",
+        )
+        code, text = self.run_cmd("rl1", "acquire", "--owner", "u1", "--agent-id", "u1a")
+        self.assertEqual(code, 2, text)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

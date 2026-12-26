@@ -17,6 +17,7 @@ description: Add, replace, freeze, or remove shared machines in a group's pool f
 - 不要杀别人的进程或容器，不要替别人释放租约，除非用户明确要求。
 - 去掉或替换一台机器前，先看它有没有未结束的租约。有租约就告诉用户，不要动那台机器上的进程。
 - 同一台机器不要写进两个组的池。
+- 用户明确要求多个组共用一台机器时，用「跨组共用机器」的写法，不要只复制普通条目。
 
 ## 加机器或换机器
 
@@ -44,14 +45,28 @@ python3 <管理目录>/agent-coord/coord.py observe-self
 crontab -l
 ```
 
-观测任务：
+观测任务（cron 的 PATH 默认找不到 `npu-smi`，必须带上 PATH）：
 
 ```bash
-* * * * * flock -w 0 /tmp/coord-observe.lock python3 <管理目录>/agent-coord/coord.py observe-self >/dev/null 2>&1
+* * * * * PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin flock -w 0 /tmp/coord-observe.lock python3 <管理目录>/agent-coord/coord.py observe-self >/dev/null 2>&1
 ```
 
 7. 再跑一次该组 `status`，确认新机器出现在看板上，并且不是“未知”。
 8. 告诉用户：加了哪几台、去掉了哪几台、看板上的状态。旧机器上若还有别人的租约或进程，一并说明，但不要去停。
+
+## 跨组共用机器
+
+多个组都要长期排队用同一台机器（整机独占互斥）时：
+
+1. 先确认该机器在各组都没有未结束租约，也没有未登记占用。
+2. 在每个相关组的 `pool_<组名>.json` 里写同一个条目，必须满足：
+   - `id`、`ssh`、`node_ip` 在各池里完全一致
+   - 每一条都带 `"shared": true`（只写进一个池的不要加，或者普通池里不要写这台）
+   - 漏标 `"shared": true` 的池会让校验报错，这是为了防止没互斥就被两边同时分出去
+3. 在这台机器上执行一次 `observe-self`（不带 `--group` 也可以，程序会自动把观测写进所有包含它的共享池），并确认上面的每分钟 cron 已配好。
+4. 分别执行每个相关组的 `status` 多跑两遍，确认这台机器在各组看板上都不是“未知”。
+5. 各组照常带自己的 `--group <组名>` 排队。同一时刻只有一个组能领到这台机器；被另一组领走时，看板会显示 `[租约中]` 和 `来自 <组名>`。
+6. 只想让某一个组暂时不用这台：只把该组池里这条改成 `"frozen": true`，不要影响其他组。
 
 ## 冻结或解冻
 
@@ -63,4 +78,4 @@ crontab -l
 
 ## 仓库里的资源池
 
-本仓库里的 `pool_*.json` 只是模板。现场机器名单写在 `<管理目录>/agent-coord/` 的对应池文件里，不要把现场地址提交回仓库。
+本仓库里的 `pool_demo.json` 只是模板，使用时改名为 `pool_<组名>.json`。现场机器名单写在 `<管理目录>/agent-coord/` 的对应池文件里，不要把现场地址提交回仓库。
